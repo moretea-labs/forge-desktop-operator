@@ -86,29 +86,29 @@ public final class UnixSocketServer: @unchecked Sendable {
     }
 
     public func stop() {
-        let (fd, lockFD, shouldUnlink): (Int32, Int32, Bool) = stateLock.withLock {
+        stateLock.withLock {
             stopped = true
-            let currentFD = serverDescriptor
-            let currentLockFD = lockDescriptor
-            let currentOwnsPath = ownsSocketPath
+            let fd = serverDescriptor
+            let lockFD = lockDescriptor
+            let shouldUnlink = ownsSocketPath
             serverDescriptor = -1
             lockDescriptor = -1
             ownsSocketPath = false
-            return (currentFD, currentLockFD, currentOwnsPath)
-        }
-        if fd >= 0 {
-            _ = Darwin.shutdown(fd, SHUT_RDWR)
-            Darwin.close(fd)
-        }
-        // Unlink only if this instance actually bound the socket path, and always
-        // unlink BEFORE releasing the exclusive flock so a racing successor's socket
-        // can never be removed.
-        if shouldUnlink {
-            unlink(path)
-        }
-        if lockFD >= 0 {
-            flock(lockFD, LOCK_UN)
-            Darwin.close(lockFD)
+            if fd >= 0 {
+                _ = Darwin.shutdown(fd, SHUT_RDWR)
+                Darwin.close(fd)
+            }
+            // Unlink only if this instance actually bound the socket path, and always
+            // unlink BEFORE releasing the exclusive flock so a racing successor's socket
+            // can never be removed. Holding stateLock across teardown ensures run()'s
+            // defer { stop() } cannot return until unlink() and flock(LOCK_UN) finish.
+            if shouldUnlink {
+                unlink(path)
+            }
+            if lockFD >= 0 {
+                flock(lockFD, LOCK_UN)
+                Darwin.close(lockFD)
+            }
         }
     }
 

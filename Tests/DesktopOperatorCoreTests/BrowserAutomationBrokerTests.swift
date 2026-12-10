@@ -634,3 +634,32 @@ private final class BrowserRuntimeBox: @unchecked Sendable {
     #expect(after[1] == originalURL)
     #expect(NSWorkspace.shared.frontmostApplication?.processIdentifier == originalFrontmostPid)
 }
+
+@Test func browserAutomationCommandBoundsOutputBytesAndPreservesMultiByteUTF8() throws {
+    let result = try BrowserAutomationBroker.runCommand(
+        "/bin/sh",
+        ["-c", "printf '你好世界你好世界'; printf '错误输出错误输出' >&2"],
+        2_000,
+        maxOutputBytes: 5
+    )
+    #expect(result.status == 0)
+    #expect(!result.stdout.isEmpty)
+    #expect(result.stdout.hasPrefix("你"))
+    #expect(result.stdout.utf8.count <= 8)
+    #expect(!result.stderr.isEmpty)
+    #expect(result.stderr.hasPrefix("错"))
+    #expect(result.stderr.utf8.count <= 8)
+}
+
+@Test func browserAutomationCommandCreatesOwnerOnlyTempFiles() throws {
+    let result = try BrowserAutomationBroker.runCommand(
+        "/usr/bin/python3",
+        ["-c", "import os, stat; print(oct(stat.S_IMODE(os.fstat(1).st_mode))[2:]); print(oct(stat.S_IMODE(os.fstat(2).st_mode))[2:])"],
+        2_000
+    )
+    #expect(result.status == 0)
+    let modes = result.stdout
+        .split(whereSeparator: \.isNewline)
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    #expect(modes == ["600", "600"])
+}

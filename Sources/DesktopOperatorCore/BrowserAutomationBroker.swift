@@ -670,8 +670,13 @@ final class BrowserAutomationBroker {
     }
 
     private func quoted(_ value: String) -> String {
-        let data = try! JSONEncoder().encode(value)
-        return String(decoding: data, as: UTF8.self)
+        if let data = try? JSONEncoder().encode(value) {
+            return String(decoding: data, as: UTF8.self)
+        }
+        let escaped = value
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return "\"\(escaped)\""
     }
 
     private func invalid(_ code: String) -> PluginError {
@@ -693,13 +698,25 @@ final class BrowserAutomationBroker {
         }
         switch command.kind {
         case "click":
-            try InputDriver.click(x: command.x!, y: command.y!, button: command.button ?? "left", clickCount: command.clickCount ?? 1)
+            guard let x = command.x, let y = command.y else {
+                throw PluginError.invalidArguments("Trusted click requires x and y coordinates")
+            }
+            try InputDriver.click(x: x, y: y, button: command.button ?? "left", clickCount: command.clickCount ?? 1)
         case "move":
-            try InputDriver.move(x: command.x!, y: command.y!, steps: command.steps ?? 1)
+            guard let x = command.x, let y = command.y else {
+                throw PluginError.invalidArguments("Trusted move requires x and y coordinates")
+            }
+            try InputDriver.move(x: x, y: y, steps: command.steps ?? 1)
         case "wheel":
-            try InputDriver.wheel(x: command.x!, y: command.y!, deltaX: command.deltaX!, deltaY: command.deltaY!)
+            guard let x = command.x, let y = command.y, let deltaX = command.deltaX, let deltaY = command.deltaY else {
+                throw PluginError.invalidArguments("Trusted wheel requires x, y, deltaX, and deltaY")
+            }
+            try InputDriver.wheel(x: x, y: y, deltaX: deltaX, deltaY: deltaY)
         case "drag":
-            try InputDriver.drag(fromX: command.fromX!, fromY: command.fromY!, toX: command.toX!, toY: command.toY!, button: command.button ?? "left", steps: command.steps ?? 10)
+            guard let fromX = command.fromX, let fromY = command.fromY, let toX = command.toX, let toY = command.toY else {
+                throw PluginError.invalidArguments("Trusted drag requires fromX, fromY, toX, and toY")
+            }
+            try InputDriver.drag(fromX: fromX, fromY: fromY, toX: toX, toY: toY, button: command.button ?? "left", steps: command.steps ?? 10)
         case "key":
             try InputDriver.press(keys: (command.key ?? "").split(separator: "+").map(String.init))
         case "text":
@@ -709,13 +726,28 @@ final class BrowserAutomationBroker {
         }
     }
 
+    static let defaultMaxCommandOutputBytes = 4 * 1024 * 1024
+
     static func runCommand(_ executable: String, _ arguments: [String], _ timeoutMs: Int) throws -> BrowserAutomationCommandResult {
+        try runCommand(executable, arguments, timeoutMs, maxOutputBytes: Self.defaultMaxCommandOutputBytes)
+    }
+
+    static func runCommand(
+        _ executable: String,
+        _ arguments: [String],
+        _ timeoutMs: Int,
+        maxOutputBytes: Int
+    ) throws -> BrowserAutomationCommandResult {
+        let clampedTimeoutMs = max(0, timeoutMs)
         let startedAt = Date()
+        let deadline = startedAt.addingTimeInterval(Double(clampedTimeoutMs) / 1_000)
+        let deadlineUptime = ProcessInfo.processInfo.systemUptime + Double(clampedTimeoutMs) / 1_000
         let tempRoot = FileManager.default.temporaryDirectory
         let stdoutURL = tempRoot.appendingPathComponent("forge-desktop-broker-stdout-\(UUID().uuidString)")
         let stderrURL = tempRoot.appendingPathComponent("forge-desktop-broker-stderr-\(UUID().uuidString)")
-        FileManager.default.createFile(atPath: stdoutURL.path, contents: nil)
-        FileManager.default.createFile(atPath: stderrURL.path, contents: nil)
+        let secureAttributes: [FileAttributeKey: Any] = [.posixPermissions: 0o600]
+        FileManager.default.createFile(atPath: stdoutURL.path, contents: nil, attributes: secureAttributes)
+        FileManager.default.createFile(atPath: stderrURL.path, contents: nil, attributes: secureAttributes)
         defer {
             try? FileManager.default.removeItem(at: stdoutURL)
             try? FileManager.default.removeItem(at: stderrURL)
@@ -736,20 +768,19 @@ final class BrowserAutomationBroker {
         environment["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
         process.environment = environment
         try process.run()
-        let deadline = startedAt.addingTimeInterval(Double(timeoutMs) / 1_000)
-        while process.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
+        while process.isRunning && ProcessInfo.processInfo.systemUptime < deadlineUptime { Thread.sleep(forTimeInterval: 0.02) }
         if process.isRunning {
             let pid = process.processIdentifier
             process.terminate()
-            let terminateDeadline = Date().addingTimeInterval(Double(Self.terminateGraceMs) / 1_000)
-            while process.isRunning && Date() < terminateDeadline { Thread.sleep(forTimeInterval: 0.01) }
+            let terminateDeadlineUptime = ProcessInfo.processInfo.systemUptime + Double(Self.terminateGraceMs) / 1_000
+            while process.isRunning && ProcessInfo.processInfo.systemUptime < terminateDeadlineUptime { Thread.sleep(forTimeInterval: 0.01) }
 
             var forcedKill = false
-            if process.isRunning {
+            if process.isRunning && pid > 0 {
                 forcedKill = true
                 _ = Darwin.kill(pid, SIGKILL)
-                let killDeadline = Date().addingTimeInterval(Double(Self.forcedKillGraceMs) / 1_000)
-                while process.isRunning && Date() < killDeadline { Thread.sleep(forTimeInterval: 0.01) }
+                let killDeadlineUptime = ProcessInfo.processInfo.systemUptime + Double(Self.forcedKillGraceMs) / 1_000
+                while process.isRunning && ProcessInfo.processInfo.systemUptime < killDeadlineUptime { Thread.sleep(forTimeInterval: 0.01) }
             }
             let processExited = !process.isRunning
             if processExited { process.waitUntilExit() }
@@ -763,7 +794,7 @@ final class BrowserAutomationBroker {
                     "owner": .string("process:\(pid)"),
                     "started_at": .string(formatter.string(from: startedAt)),
                     "deadline": .string(formatter.string(from: deadline)),
-                    "timeout_ms": .number(Double(timeoutMs)),
+                    "timeout_ms": .number(Double(clampedTimeoutMs)),
                     "forced_kill": .bool(forcedKill),
                     "process_exited": .bool(processExited),
                 ])
@@ -772,8 +803,17 @@ final class BrowserAutomationBroker {
         process.waitUntilExit()
         try stdoutHandle.synchronize()
         try stderrHandle.synchronize()
-        let stdout = String(decoding: (try? Data(contentsOf: stdoutURL)) ?? Data(), as: UTF8.self)
-        let stderr = String(decoding: (try? Data(contentsOf: stderrURL)) ?? Data(), as: UTF8.self)
+        let stdout = Self.readBoundedUTF8(from: stdoutURL, maxBytes: maxOutputBytes)
+        let stderr = Self.readBoundedUTF8(from: stderrURL, maxBytes: maxOutputBytes)
         return BrowserAutomationCommandResult(status: process.terminationStatus, stdout: stdout, stderr: stderr)
+    }
+
+    private static func readBoundedUTF8(from url: URL, maxBytes: Int) -> String {
+        guard maxBytes > 0, let handle = try? FileHandle(forReadingFrom: url) else {
+            return ""
+        }
+        defer { try? handle.close() }
+        let data = (try? handle.read(upToCount: maxBytes)) ?? Data()
+        return String(decoding: data, as: UTF8.self)
     }
 }
