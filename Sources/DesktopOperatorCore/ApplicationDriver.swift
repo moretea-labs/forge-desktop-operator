@@ -84,8 +84,80 @@ public enum DesktopApplicationLaunchOwnership: String, Codable, Equatable, Senda
 
 public struct ApplicationLaunchResult {
     public let application: NSRunningApplication
+    public let pid: Int32
     public let ownership: DesktopApplicationLaunchOwnership
     public let ownedProcessIdentifier: Int32?
+
+    public init(
+        application: NSRunningApplication,
+        pid: Int32? = nil,
+        ownership: DesktopApplicationLaunchOwnership,
+        ownedProcessIdentifier: Int32?
+    ) {
+        self.application = application
+        self.pid = pid ?? application.processIdentifier
+        self.ownership = ownership
+        self.ownedProcessIdentifier = ownedProcessIdentifier
+    }
+}
+
+public struct ResolvedRunningApplication {
+    public let application: NSRunningApplication
+    public let pid: Int32
+}
+
+struct WindowOwnerCandidate: Equatable, Sendable {
+    let pid: Int32
+    let ownerName: String
+}
+
+struct ProcessBundleEvidence: Equatable, Sendable {
+    let pid: Int32
+    let executablePath: String?
+    let bundlePath: String?
+    let bundleIdentifier: String?
+}
+
+struct AppKitApplicationCandidate: Equatable, Sendable {
+    let pid: Int32
+    let bundleIdentifier: String?
+    let localizedName: String?
+    let bundlePath: String?
+    let executablePath: String?
+    let isActive: Bool
+    let isHidden: Bool
+    let isTerminated: Bool
+
+    init(
+        pid: Int32,
+        bundleIdentifier: String?,
+        localizedName: String?,
+        bundlePath: String?,
+        executablePath: String?,
+        isActive: Bool = false,
+        isHidden: Bool = false,
+        isTerminated: Bool = false
+    ) {
+        self.pid = pid
+        self.bundleIdentifier = bundleIdentifier
+        self.localizedName = localizedName
+        self.bundlePath = bundlePath
+        self.executablePath = executablePath
+        self.isActive = isActive
+        self.isHidden = isHidden
+        self.isTerminated = isTerminated
+    }
+
+    init(application: NSRunningApplication) {
+        self.pid = application.processIdentifier
+        self.bundleIdentifier = application.bundleIdentifier
+        self.localizedName = application.localizedName
+        self.bundlePath = application.bundleURL?.path
+        self.executablePath = application.executableURL?.path
+        self.isActive = application.isActive
+        self.isHidden = application.isHidden
+        self.isTerminated = application.isTerminated
+    }
 }
 
 public enum ExactApplicationTerminationOutcome: String, Equatable, Sendable {
@@ -95,25 +167,52 @@ public enum ExactApplicationTerminationOutcome: String, Equatable, Sendable {
 
 public enum ApplicationDriver {
     public static func findRunning(bundleIdentifier: String?, appName: String?) -> NSRunningApplication? {
+        try? findRunningResolved(bundleIdentifier: bundleIdentifier, appName: appName)?.application
+    }
+
+    public static func findRunningResolved(
+        bundleIdentifier: String?,
+        appName: String?
+    ) throws -> ResolvedRunningApplication? {
+        var invalidPIDMatches: [NSRunningApplication] = []
+
         if let bundleIdentifier {
             let bundleMatches = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier)
             if let running = preferredRunningApplication(bundleMatches) {
-                return running
+                return ResolvedRunningApplication(application: running, pid: running.processIdentifier)
             }
+            invalidPIDMatches.append(contentsOf: bundleMatches.filter { !$0.isTerminated && $0.processIdentifier <= 0 })
         }
 
         let workspaceMatches = NSWorkspace.shared.runningApplications.filter { app in
-            guard !app.isTerminated, processIsAlive(app.processIdentifier) else { return false }
+            guard !app.isTerminated else { return false }
             if let bundleIdentifier, app.bundleIdentifier == bundleIdentifier { return true }
             if let appName, app.localizedName?.caseInsensitiveCompare(appName) == .orderedSame { return true }
             return false
         }
-        return preferredRunningApplication(workspaceMatches)
+        if let running = preferredRunningApplication(workspaceMatches) {
+            return ResolvedRunningApplication(application: running, pid: running.processIdentifier)
+        }
+        for app in workspaceMatches where app.processIdentifier <= 0 {
+            if !invalidPIDMatches.contains(where: { $0 === app }) {
+                invalidPIDMatches.append(app)
+            }
+        }
+
+        guard let fallbackApp = preferredInvalidPIDApplication(invalidPIDMatches) else {
+            return nil
+        }
+        let resolvedPID = try resolvePositivePID(
+            for: fallbackApp,
+            expectedBundleIdentifier: bundleIdentifier,
+            expectedAppName: appName
+        )
+        return ResolvedRunningApplication(application: fallbackApp, pid: resolvedPID)
     }
 
     private static func preferredRunningApplication(_ applications: [NSRunningApplication]) -> NSRunningApplication? {
         applications
-            .filter { !$0.isTerminated && processIsAlive($0.processIdentifier) }
+            .filter { !$0.isTerminated && $0.processIdentifier > 0 && processIsAlive($0.processIdentifier) }
             .sorted { lhs, rhs in
                 if lhs.isActive != rhs.isActive { return lhs.isActive }
                 if lhs.isHidden != rhs.isHidden { return !lhs.isHidden }
@@ -122,9 +221,197 @@ public enum ApplicationDriver {
             .first
     }
 
+    private static func preferredInvalidPIDApplication(_ applications: [NSRunningApplication]) -> NSRunningApplication? {
+        applications
+            .filter { !$0.isTerminated && $0.processIdentifier <= 0 }
+            .sorted { lhs, rhs in
+                if lhs.isActive != rhs.isActive { return lhs.isActive }
+                if lhs.isHidden != rhs.isHidden { return !lhs.isHidden }
+                let lhsHasBundle = lhs.bundleURL != nil || lhs.executableURL != nil
+                let rhsHasBundle = rhs.bundleURL != nil || rhs.executableURL != nil
+                if lhsHasBundle != rhsHasBundle { return lhsHasBundle }
+                return (lhs.bundleIdentifier ?? "") < (rhs.bundleIdentifier ?? "")
+            }
+            .first
+    }
+
     static func processIsAlive(_ pid: Int32) -> Bool {
+        guard pid > 0 else { return false }
         if Darwin.kill(pid, 0) == 0 { return true }
         return errno == EPERM
+    }
+
+    static func normalizePath(_ path: String) -> String {
+        URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    static func enclosingAppBundlePath(forExecutablePath executablePath: String) -> String? {
+        var current = URL(fileURLWithPath: executablePath).deletingLastPathComponent()
+        while current.path != "/" && !current.path.isEmpty {
+            if current.pathExtension.caseInsensitiveCompare("app") == .orderedSame {
+                return current.path
+            }
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path { break }
+            current = parent
+        }
+        return nil
+    }
+
+    static func processExecutablePath(pid: Int32) -> String? {
+        guard pid > 0 else { return nil }
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        let length = Darwin.proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        guard length > 0 else { return nil }
+        return String(decoding: buffer.prefix(Int(length)), as: UTF8.self)
+    }
+
+    static func processBundleEvidence(pid: Int32) -> ProcessBundleEvidence? {
+        guard pid > 0, let rawExecutablePath = processExecutablePath(pid: pid) else { return nil }
+        let executablePath = normalizePath(rawExecutablePath)
+        let bundlePath = enclosingAppBundlePath(forExecutablePath: executablePath).map(normalizePath)
+        let bundleIdentifier = bundlePath.flatMap { Bundle(path: $0)?.bundleIdentifier }
+        return ProcessBundleEvidence(
+            pid: pid,
+            executablePath: executablePath,
+            bundlePath: bundlePath,
+            bundleIdentifier: bundleIdentifier
+        )
+    }
+
+    static func windowOwnerCandidates() -> [WindowOwnerCandidate] {
+        let options: CGWindowListOption = [.excludeDesktopElements]
+        guard let raw = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        return raw.compactMap { item in
+            guard let ownerPid = (item[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  ownerPid > 0 else {
+                return nil
+            }
+            let ownerName = item[kCGWindowOwnerName as String] as? String ?? ""
+            return WindowOwnerCandidate(pid: ownerPid, ownerName: ownerName)
+        }
+    }
+
+    static func resolvePositivePID(
+        for application: NSRunningApplication,
+        expectedBundleIdentifier: String?,
+        expectedAppName: String?,
+        expectedBundlePath: String? = nil
+    ) throws -> Int32 {
+        let candidate = AppKitApplicationCandidate(application: application)
+        let resolvedExpectedBundlePath = expectedBundlePath
+            ?? candidate.bundlePath
+            ?? installedApplicationURL(
+                bundleIdentifier: expectedBundleIdentifier ?? candidate.bundleIdentifier,
+                appName: expectedAppName ?? candidate.localizedName
+            )?.path
+        return try resolvePositivePID(
+            for: candidate,
+            expectedBundleIdentifier: expectedBundleIdentifier,
+            expectedAppName: expectedAppName,
+            expectedBundlePath: resolvedExpectedBundlePath
+        )
+    }
+
+    static func resolvePositivePID(
+        for candidate: AppKitApplicationCandidate,
+        expectedBundleIdentifier: String?,
+        expectedAppName: String?,
+        expectedBundlePath: String? = nil,
+        windowOwners: () -> [WindowOwnerCandidate] = windowOwnerCandidates,
+        processEvidence: (Int32) -> ProcessBundleEvidence? = processBundleEvidence,
+        isAlive: (Int32) -> Bool = processIsAlive
+    ) throws -> Int32 {
+        guard !candidate.isTerminated else {
+            throw PluginError(
+                code: "APP_NOT_RUNNING",
+                message: "Target application is no longer running",
+                retryable: true,
+                domain: "application"
+            )
+        }
+        if candidate.pid > 0 {
+            guard isAlive(candidate.pid) else {
+                throw PluginError(
+                    code: "APP_NOT_RUNNING",
+                    message: "Target application process \(candidate.pid) is no longer alive",
+                    retryable: true,
+                    domain: "application"
+                )
+            }
+            return candidate.pid
+        }
+
+        let targetBundleIdentifier = (expectedBundleIdentifier ?? candidate.bundleIdentifier)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveBundleIdentifier = (targetBundleIdentifier?.isEmpty == false) ? targetBundleIdentifier : nil
+        let targetBundlePath = (expectedBundlePath ?? candidate.bundlePath).map(normalizePath)
+        let targetExecutablePath = candidate.executablePath.map(normalizePath)
+        let label = effectiveBundleIdentifier ?? expectedAppName ?? candidate.localizedName ?? "application"
+
+        guard targetBundlePath != nil || targetExecutablePath != nil || effectiveBundleIdentifier != nil else {
+            throw PluginError(
+                code: "APP_PID_RESOLUTION_UNVERIFIABLE",
+                message: "AppKit reported invalid PID \(candidate.pid) for \(label) and no bundle identity or path is available to verify WindowServer owners",
+                retryable: false,
+                domain: "application"
+            )
+        }
+
+        var seen = Set<Int32>()
+        var liveOwnerPIDs: [Int32] = []
+        for owner in windowOwners() where owner.pid > 0 && seen.insert(owner.pid).inserted {
+            if isAlive(owner.pid) {
+                liveOwnerPIDs.append(owner.pid)
+            }
+        }
+
+        let matchedPIDs = liveOwnerPIDs.filter { pid in
+            guard let evidence = processEvidence(pid),
+                  let rawExec = evidence.executablePath,
+                  !rawExec.isEmpty else {
+                return false
+            }
+            let execPath = normalizePath(rawExec)
+            let bundlePath = (evidence.bundlePath ?? enclosingAppBundlePath(forExecutablePath: execPath)).map(normalizePath)
+
+            if let targetExecutablePath {
+                guard execPath == targetExecutablePath else { return false }
+            }
+            if let targetBundlePath {
+                let matchesBundle = bundlePath == targetBundlePath || execPath.hasPrefix(targetBundlePath + "/Contents/")
+                guard matchesBundle else { return false }
+            }
+            if let effectiveBundleIdentifier {
+                if let actualBundleIdentifier = evidence.bundleIdentifier {
+                    guard actualBundleIdentifier == effectiveBundleIdentifier else { return false }
+                } else if targetBundlePath == nil && targetExecutablePath == nil {
+                    return false
+                }
+            }
+            return true
+        }
+
+        if matchedPIDs.count == 1, let resolved = matchedPIDs.first, resolved > 0 {
+            return resolved
+        }
+        if matchedPIDs.isEmpty {
+            throw PluginError(
+                code: "APP_PID_UNRESOLVED",
+                message: "AppKit reported invalid PID \(candidate.pid) for \(label) and WindowServer found no live process matching the exact application bundle",
+                retryable: true,
+                domain: "application"
+            )
+        }
+        let pidList = matchedPIDs.sorted().map(String.init).joined(separator: ", ")
+        throw PluginError(
+            code: "APP_PID_AMBIGUOUS",
+            message: "AppKit reported invalid PID \(candidate.pid) for \(label) and WindowServer matched multiple live processes (\(pidList)) for the exact application bundle",
+            retryable: false,
+            domain: "application"
+        )
     }
 
     private final class SilentLaunchResult: @unchecked Sendable {
@@ -371,8 +658,12 @@ public enum ApplicationDriver {
         sessionIsLocked(CGSessionCopyCurrentDictionary())
     }
 
-    public static func activate(_ application: NSRunningApplication, timeoutSeconds: TimeInterval = 5) throws {
-        guard !application.isTerminated, processIsAlive(application.processIdentifier) else {
+    public static func activate(_ application: NSRunningApplication, pid: Int32? = nil, timeoutSeconds: TimeInterval = 5) throws {
+        let resolvedPID = pid ?? application.processIdentifier
+        guard resolvedPID > 0 else {
+            throw PluginError(code: "APP_PID_INVALID", message: "Target application has an invalid process identifier (\(resolvedPID))", retryable: false, domain: "application")
+        }
+        guard !application.isTerminated, processIsAlive(resolvedPID) else {
             throw PluginError(code: "APP_ACTIVATION_FAILED", message: "Target application is no longer running", retryable: true, domain: "application")
         }
         if currentSessionIsLocked() {
@@ -383,7 +674,7 @@ public enum ApplicationDriver {
                 domain: "application"
             )
         }
-        let pid = application.processIdentifier
+        let pid = resolvedPID
         try establishForegroundAuthority(
             pid: pid,
             timeoutSeconds: timeoutSeconds,
@@ -427,13 +718,13 @@ public enum ApplicationDriver {
                     throw PluginError(code: "APP_BUNDLE_PATH_MISMATCH", message: "The requested process is not running from the exact application bundle path", retryable: false, domain: "application")
                 }
             }
-            return ApplicationLaunchResult(application: application, ownership: .preexisting, ownedProcessIdentifier: nil)
+            return ApplicationLaunchResult(application: application, pid: exactProcessIdentifier, ownership: .preexisting, ownedProcessIdentifier: nil)
         }
         guard exactBundlePath == nil else {
             throw PluginError.invalidArguments("bundle_path requires exact process_id")
         }
-        if let running = findRunning(bundleIdentifier: bundleIdentifier, appName: appName) {
-            return ApplicationLaunchResult(application: running, ownership: .preexisting, ownedProcessIdentifier: nil)
+        if let running = try findRunningResolved(bundleIdentifier: bundleIdentifier, appName: appName) {
+            return ApplicationLaunchResult(application: running.application, pid: running.pid, ownership: .preexisting, ownedProcessIdentifier: nil)
         }
         guard launch else {
             throw PluginError(code: "APP_NOT_RUNNING", message: "Target application is not running", retryable: true, domain: "application")
@@ -449,7 +740,13 @@ public enum ApplicationDriver {
         // foreground focus.
         if let applicationURL = installedApplicationURL(bundleIdentifier: bundleIdentifier, appName: appName) {
             let application = try launchSilently(applicationURL: applicationURL)
-            return ApplicationLaunchResult(application: application, ownership: .providerLaunched, ownedProcessIdentifier: application.processIdentifier)
+            let resolvedPID = try resolvePositivePID(
+                for: application,
+                expectedBundleIdentifier: bundleIdentifier,
+                expectedAppName: appName,
+                expectedBundlePath: applicationURL.path
+            )
+            return ApplicationLaunchResult(application: application, pid: resolvedPID, ownership: .providerLaunched, ownedProcessIdentifier: resolvedPID)
         }
 
         // Keep the previous generic fallback for applications that are discoverable
@@ -476,12 +773,18 @@ public enum ApplicationDriver {
         }
 
         let deadline = Date().addingTimeInterval(8)
+        var lastResolutionError: PluginError?
         repeat {
-            if let running = findRunning(bundleIdentifier: bundleIdentifier, appName: appName) {
-                return ApplicationLaunchResult(application: running, ownership: .providerLaunched, ownedProcessIdentifier: running.processIdentifier)
+            do {
+                if let running = try findRunningResolved(bundleIdentifier: bundleIdentifier, appName: appName) {
+                    return ApplicationLaunchResult(application: running.application, pid: running.pid, ownership: .providerLaunched, ownedProcessIdentifier: running.pid)
+                }
+            } catch let error as PluginError {
+                lastResolutionError = error
             }
             Thread.sleep(forTimeInterval: 0.1)
         } while Date() < deadline
+        if let lastResolutionError { throw lastResolutionError }
 
         throw PluginError(code: "APP_LAUNCH_TIMEOUT", message: "Application did not appear in the GUI session", retryable: true, domain: "application")
     }
@@ -496,6 +799,9 @@ public enum ApplicationDriver {
         appName: String?,
         timeoutSeconds: TimeInterval = 2
     ) throws -> ExactApplicationTerminationOutcome {
+        guard pid > 0 else {
+            throw PluginError(code: "APP_PID_INVALID", message: "Exact termination requires a positive process identifier", retryable: false, domain: "application")
+        }
         guard processIsAlive(pid) else { return .alreadyStopped }
         guard let application = NSRunningApplication(processIdentifier: pid), !application.isTerminated else {
             return .alreadyStopped
@@ -525,7 +831,8 @@ public enum ApplicationDriver {
         guard let marker = output.range(of: "pid =") else { return nil }
         let suffix = output[marker.upperBound...]
         guard let token = suffix.split(whereSeparator: { $0.isWhitespace }).first else { return nil }
-        return Int32(token)
+        guard let pid = Int32(token), pid > 0 else { return nil }
+        return pid
     }
 
     static func runBoundedProcess(
@@ -675,7 +982,8 @@ public enum ApplicationDriver {
     }
 
     static func foregroundMatches(pid: Int32, frontmostPID: Int32?) -> Bool {
-        frontmostPID == pid
+        guard pid > 0, let frontmostPID, frontmostPID > 0 else { return false }
+        return frontmostPID == pid
     }
 
     static func isActive(pid: Int32, deadline: ActivationDeadline) throws -> Bool {
@@ -713,10 +1021,12 @@ public enum ApplicationDriver {
     }
 
     public static func windows(pid: Int32? = nil) -> [DesktopWindow] {
+        if let pid, pid <= 0 { return [] }
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         guard let raw = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return [] }
         return raw.compactMap { item in
             let ownerPid = (item[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
+            guard ownerPid > 0 else { return nil }
             if let pid, ownerPid != pid { return nil }
             guard let number = (item[kCGWindowNumber as String] as? NSNumber)?.uint32Value else { return nil }
             let bounds: DesktopFrame?

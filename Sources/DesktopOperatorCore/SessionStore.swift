@@ -50,7 +50,7 @@ public final class DesktopSessionState {
 /// Process-local provider bindings only. Forge owns durable Computer target/session authority.
 /// Restart intentionally drops every interaction id, AX handle and visual evidence binding.
 public final class DesktopSessionStore {
-    public typealias ApplicationResolver = (DesktopSessionRecord) -> DesktopSessionRecord?
+    public typealias ApplicationResolver = (DesktopSessionRecord) throws -> DesktopSessionRecord?
 
     private var sessions: [String: DesktopSessionState] = [:]
     private let lock = NSLock()
@@ -69,6 +69,7 @@ public final class DesktopSessionStore {
 
     public func create(
         application: NSRunningApplication,
+        pid: Int32? = nil,
         reuseExisting: Bool = true,
         applicationOwnership: DesktopApplicationLaunchOwnership = .preexisting,
         ownedProcessIdentifier: Int32? = nil,
@@ -78,16 +79,25 @@ public final class DesktopSessionStore {
         guard !application.isTerminated else {
             throw PluginError(code: "APP_TERMINATED", message: "The selected application is no longer running", retryable: true)
         }
+        let resolvedPID = pid ?? application.processIdentifier
+        guard resolvedPID > 0 else {
+            throw PluginError(
+                code: "APP_PID_INVALID",
+                message: "Desktop session requires a positive process identifier (got \(resolvedPID))",
+                retryable: true,
+                domain: "session"
+            )
+        }
         lock.lock()
         defer { lock.unlock() }
-        if let exactProcessIdentifier, exactProcessIdentifier != application.processIdentifier {
+        if let exactProcessIdentifier, exactProcessIdentifier != resolvedPID {
             throw PluginError(code: "APP_PROCESS_IDENTITY_MISMATCH", message: "Exact process selector differs from the selected application", retryable: false, domain: "session")
         }
-        if reuseExisting, let existing = reusableSessionLocked(application: application) {
+        if reuseExisting, let existing = reusableSessionLocked(application: application, pid: resolvedPID) {
             existing.withLock {
                 existing.exactProcessIdentifier = exactProcessIdentifier
                 existing.exactBundlePath = exactBundlePath
-                existing.record.pid = application.processIdentifier
+                existing.record.pid = resolvedPID
                 existing.elements.removeAll(keepingCapacity: false)
                 existing.elementWindowRefs.removeAll(keepingCapacity: false)
                 existing.elementFrames.removeAll(keepingCapacity: false)
@@ -95,7 +105,7 @@ public final class DesktopSessionStore {
             }
             return existing
         }
-        if applicationOwnership == .providerLaunched, ownedProcessIdentifier != application.processIdentifier {
+        if applicationOwnership == .providerLaunched, ownedProcessIdentifier != resolvedPID {
             throw PluginError(code: "APP_LAUNCH_PROVENANCE_INVALID", message: "Provider-launched session ownership requires the exact launched process identifier", retryable: false, domain: "session")
         }
         if applicationOwnership == .preexisting, ownedProcessIdentifier != nil {
@@ -104,7 +114,7 @@ public final class DesktopSessionStore {
         let id = "desk_\(UUID().uuidString.lowercased())"
         let record = DesktopSessionRecord(
             interactionId: id,
-            pid: application.processIdentifier,
+            pid: resolvedPID,
             bundleIdentifier: application.bundleIdentifier,
             appName: application.localizedName ?? application.bundleIdentifier ?? "Unknown",
             createdAt: Date(),
@@ -138,10 +148,18 @@ public final class DesktopSessionStore {
             )
             return state
         }
-        guard let rebound = applicationResolver(current) else {
+        guard let rebound = try applicationResolver(current) else {
             throw PluginError(
                 code: "SESSION_TARGET_NOT_RUNNING",
                 message: "Desktop provider binding \(id) targets an application that is no longer running",
+                retryable: true,
+                domain: "session"
+            )
+        }
+        guard rebound.pid > 0 else {
+            throw PluginError(
+                code: "APP_PID_INVALID",
+                message: "Desktop provider binding \(id) resolved to an invalid process identifier (\(rebound.pid))",
                 retryable: true,
                 domain: "session"
             )
@@ -175,22 +193,30 @@ public final class DesktopSessionStore {
         return "name:\(record.appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
     }
 
-    public static func resolveLiveApplication(_ record: DesktopSessionRecord) -> DesktopSessionRecord? {
-        guard let application = ApplicationDriver.findRunning(
+    public static func resolveLiveApplication(_ record: DesktopSessionRecord) throws -> DesktopSessionRecord? {
+        guard let resolved = try ApplicationDriver.findRunningResolved(
             bundleIdentifier: record.bundleIdentifier,
             appName: record.appName
         ) else { return nil }
+        guard resolved.pid > 0 else {
+            throw PluginError(
+                code: "APP_PID_INVALID",
+                message: "Resolved application process identifier must be positive (got \(resolved.pid))",
+                retryable: true,
+                domain: "session"
+            )
+        }
         var rebound = record
-        rebound.pid = application.processIdentifier
+        rebound.pid = resolved.pid
         rebound.lastObservedAt = nil
         rebound.snapshotRevision = 0
         return rebound
     }
 
-    private func reusableSessionLocked(application: NSRunningApplication) -> DesktopSessionState? {
+    private func reusableSessionLocked(application: NSRunningApplication, pid: Int32) -> DesktopSessionState? {
         let candidate = DesktopSessionRecord(
             interactionId: "candidate",
-            pid: application.processIdentifier,
+            pid: pid,
             bundleIdentifier: application.bundleIdentifier,
             appName: application.localizedName ?? application.bundleIdentifier ?? "Unknown",
             createdAt: Date(),

@@ -140,10 +140,11 @@ public final class PluginRuntime {
                     exactBundlePath: exactBundlePath
                 )
                 if activate {
-                    try ApplicationDriver.activate(launchResult.application)
+                    try ApplicationDriver.activate(launchResult.application, pid: launchResult.pid)
                 }
                 let record = try JSONValue.encode(self.sessions.create(
                     application: launchResult.application,
+                    pid: launchResult.pid,
                     reuseExisting: reuseExisting,
                     applicationOwnership: launchResult.ownership,
                     ownedProcessIdentifier: launchResult.ownedProcessIdentifier,
