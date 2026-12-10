@@ -38,10 +38,11 @@ public enum UnixSocketClient {
         payload.append(0x0A)
         try writeAll(payload, to: descriptor)
 
+        let maxResponseBytes = 16 * 1_024 * 1_024
         var response = Data()
-        var byte: UInt8 = 0
+        var chunk = [UInt8](repeating: 0, count: 8_192)
         while true {
-            let count = Darwin.read(descriptor, &byte, 1)
+            let count = Darwin.read(descriptor, &chunk, chunk.count)
             if count == 0 {
                 throw PluginError(code: "SOCKET_RESPONSE_MISSING", message: "Plugin closed the connection without a response", retryable: true, domain: "transport")
             }
@@ -49,11 +50,16 @@ public enum UnixSocketClient {
                 if errno == EINTR { continue }
                 throw socketError("read")
             }
-            if byte == 0x0A {
+            let slice = chunk[..<count]
+            if let newline = slice.firstIndex(of: 0x0A) {
+                response.append(contentsOf: slice[..<newline])
+                if response.count > maxResponseBytes {
+                    throw PluginError(code: "SOCKET_RESPONSE_TOO_LARGE", message: "Plugin response exceeded 16 MiB", domain: "transport")
+                }
                 return try JSONDecoder.repoHarness.decode(RPCResponse.self, from: response)
             }
-            response.append(byte)
-            if response.count > 16 * 1_024 * 1_024 {
+            response.append(contentsOf: slice)
+            if response.count > maxResponseBytes {
                 throw PluginError(code: "SOCKET_RESPONSE_TOO_LARGE", message: "Plugin response exceeded 16 MiB", domain: "transport")
             }
         }

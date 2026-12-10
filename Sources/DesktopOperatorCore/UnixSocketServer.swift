@@ -4,8 +4,11 @@ import Foundation
 public final class UnixSocketServer: @unchecked Sendable {
     private let path: String
     private let runtime: PluginRuntime
+    private let stateLock = NSLock()
     private var serverDescriptor: Int32 = -1
     private var lockDescriptor: Int32 = -1
+    private var ownsSocketPath = false
+    private var stopped = false
     private let clientQueue = DispatchQueue(label: "com.moretea.forge.desktop-operator.clients", attributes: .concurrent)
 
     public init(path: String, runtime: PluginRuntime) {
@@ -18,10 +21,18 @@ public final class UnixSocketServer: @unchecked Sendable {
     public func run() throws {
         try PluginPaths.ensureRuntimeDirectories()
         try FileManager.default.createDirectory(atPath: URL(fileURLWithPath: path).deletingLastPathComponent().path, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        stateLock.lock()
+        stopped = false
+        stateLock.unlock()
+
         try acquireInstanceLock()
-        unlink(path)
-        serverDescriptor = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard serverDescriptor >= 0 else { throw socketError("socket") }
+        defer { stop() }
+
+        let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard descriptor >= 0 else { throw socketError("socket") }
+        stateLock.lock()
+        serverDescriptor = descriptor
+        stateLock.unlock()
 
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)
@@ -34,19 +45,33 @@ public final class UnixSocketServer: @unchecked Sendable {
             let destination = UnsafeMutableRawPointer(pointer).assumingMemoryBound(to: CChar.self)
             for (index, byte) in bytes.enumerated() { destination[index] = byte }
         }
+
+        // Only unlink a stale socket path after holding the exclusive instance lock.
+        unlink(path)
         let bindResult = withUnsafePointer(to: &address) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPointer in
-                Darwin.bind(serverDescriptor, sockaddrPointer, socklen_t(MemoryLayout<sockaddr_un>.size))
+                Darwin.bind(descriptor, sockaddrPointer, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
         guard bindResult == 0 else { throw socketError("bind") }
+        stateLock.lock()
+        ownsSocketPath = true
+        stateLock.unlock()
+
         chmod(path, 0o600)
-        guard listen(serverDescriptor, 16) == 0 else { throw socketError("listen") }
+        guard listen(descriptor, 16) == 0 else { throw socketError("listen") }
 
         while !runtime.shutdownRequested {
-            let client = accept(serverDescriptor, nil, nil)
+            let listenFD: Int32 = stateLock.withLock {
+                stopped ? -1 : serverDescriptor
+            }
+            guard listenFD >= 0 else { break }
+
+            let client = accept(listenFD, nil, nil)
             if client < 0 {
                 if errno == EINTR { continue }
+                let exiting = stateLock.withLock { stopped || serverDescriptor < 0 }
+                if exiting || runtime.shutdownRequested { break }
                 throw socketError("accept")
             }
             var noSigPipe: Int32 = 1
@@ -58,19 +83,32 @@ public final class UnixSocketServer: @unchecked Sendable {
                 handleClient(client)
             }
         }
-        stop()
     }
 
     public func stop() {
-        if serverDescriptor >= 0 {
-            Darwin.close(serverDescriptor)
+        let (fd, lockFD, shouldUnlink): (Int32, Int32, Bool) = stateLock.withLock {
+            stopped = true
+            let currentFD = serverDescriptor
+            let currentLockFD = lockDescriptor
+            let currentOwnsPath = ownsSocketPath
             serverDescriptor = -1
-        }
-        unlink(path)
-        if lockDescriptor >= 0 {
-            flock(lockDescriptor, LOCK_UN)
-            Darwin.close(lockDescriptor)
             lockDescriptor = -1
+            ownsSocketPath = false
+            return (currentFD, currentLockFD, currentOwnsPath)
+        }
+        if fd >= 0 {
+            _ = Darwin.shutdown(fd, SHUT_RDWR)
+            Darwin.close(fd)
+        }
+        // Unlink only if this instance actually bound the socket path, and always
+        // unlink BEFORE releasing the exclusive flock so a racing successor's socket
+        // can never be removed.
+        if shouldUnlink {
+            unlink(path)
+        }
+        if lockFD >= 0 {
+            flock(lockFD, LOCK_UN)
+            Darwin.close(lockFD)
         }
     }
 
@@ -107,21 +145,27 @@ public final class UnixSocketServer: @unchecked Sendable {
                     encoded.append(0x0A)
                     try writeAll(encoded, to: descriptor)
                 } catch {
+                    if runtime.shutdownRequested { stop() }
                     return
                 }
-                if runtime.shutdownRequested { return }
+                if runtime.shutdownRequested {
+                    stop()
+                    return
+                }
             }
         }
     }
 
     private func acquireInstanceLock() throws {
         let lockPath = path + ".lock"
-        lockDescriptor = open(lockPath, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
-        guard lockDescriptor >= 0 else { throw socketError("lock_open") }
-        guard flock(lockDescriptor, LOCK_EX | LOCK_NB) == 0 else {
-            Darwin.close(lockDescriptor)
-            lockDescriptor = -1
+        let fd = open(lockPath, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else { throw socketError("lock_open") }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            Darwin.close(fd)
             throw PluginError(code: "SOCKET_ALREADY_ACTIVE", message: "Another desktop-operator instance owns \(path)", retryable: true, domain: "transport")
+        }
+        stateLock.withLock {
+            lockDescriptor = fd
         }
     }
 
