@@ -750,26 +750,32 @@ public enum ApplicationDriver {
         }
 
         // Keep the previous generic fallback for applications that are discoverable
-        // by LaunchServices name but do not live in one of the bounded app roots.
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        if let bundleIdentifier {
-            process.arguments = ["-g", "-b", bundleIdentifier]
-        } else {
-            process.arguments = ["-g", "-a", appName!]
-        }
-        let errorPipe = Pipe()
-        process.standardError = errorPipe
+        // by LaunchServices name but do not live in one of the bounded app roots,
+        // while bounding the /usr/bin/open helper to a monotonic deadline.
+        let openArguments = bundleIdentifier.map { ["-g", "-b", $0] } ?? ["-g", "-a", appName!]
+        let openOutput: ActivationProcessOutput
         do {
-            try process.run()
-            process.waitUntilExit()
+            openOutput = try runBoundedProcess(
+                executableURL: URL(fileURLWithPath: "/usr/bin/open"),
+                arguments: openArguments,
+                deadline: ActivationDeadline(timeoutSeconds: 8),
+                stage: "app_launch_open"
+            )
+        } catch let error as PluginError {
+            throw PluginError(
+                code: "APP_LAUNCH_FAILED",
+                message: error.message,
+                retryable: error.retryable,
+                domain: "application",
+                details: error.details
+            )
         } catch {
             throw PluginError(code: "APP_LAUNCH_FAILED", message: error.localizedDescription, retryable: true, domain: "application")
         }
-        guard process.terminationStatus == 0 else {
-            let data = errorPipe.fileHandleForReading.readDataToEndOfFile()
-            let message = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw PluginError(code: "APP_LAUNCH_FAILED", message: message ?? "open exited with status \(process.terminationStatus)", retryable: true, domain: "application")
+        guard openOutput.terminationStatus == 0 else {
+            let trimmed = openOutput.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            let message = trimmed.isEmpty ? "open exited with status \(openOutput.terminationStatus)" : trimmed
+            throw PluginError(code: "APP_LAUNCH_FAILED", message: message, retryable: true, domain: "application")
         }
 
         let deadline = Date().addingTimeInterval(8)
@@ -846,7 +852,7 @@ public enum ApplicationDriver {
         func elapsedMilliseconds() -> Double {
             Double(DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000
         }
-        func errorDetails(helperPID: Int32? = nil, helperReaped: Bool? = nil) -> JSONValue {
+        func errorDetails(helperPID: Int32? = nil, helperReaped: Bool? = nil, forcedKill: Bool? = nil) -> JSONValue {
             var values: [String: JSONValue] = [
                 "stage": .string(stage),
                 "elapsed_ms": .number(elapsedMilliseconds()),
@@ -854,6 +860,7 @@ public enum ApplicationDriver {
             ]
             if let helperPID { values["helper_pid"] = .number(Double(helperPID)) }
             if let helperReaped { values["helper_reaped"] = .bool(helperReaped) }
+            if let forcedKill { values["forced_kill"] = .bool(forcedKill) }
             return .object(values)
         }
 
@@ -926,7 +933,13 @@ public enum ApplicationDriver {
             if process.isRunning {
                 process.terminate()
             }
-            let reaped = terminated.wait(timeout: .now() + .milliseconds(200)) == .success || !process.isRunning
+            var reaped = terminated.wait(timeout: .now() + .milliseconds(200)) == .success || !process.isRunning
+            var forcedKill = false
+            if !reaped && process.isRunning && helperPID > 0 {
+                forcedKill = true
+                _ = Darwin.kill(helperPID, SIGKILL)
+                reaped = terminated.wait(timeout: .now() + .milliseconds(200)) == .success || !process.isRunning
+            }
             closePipes()
             throw PluginError(
                 code: reaped ? "APP_ACTIVATION_HELPER_TIMEOUT" : "APP_ACTIVATION_HELPER_REAP_FAILED",
@@ -935,7 +948,7 @@ public enum ApplicationDriver {
                     : "Activation helper \(stage) exceeded its deadline but its exact child did not exit within the cleanup grace",
                 retryable: true,
                 domain: "application",
-                details: errorDetails(helperPID: helperPID, helperReaped: reaped)
+                details: errorDetails(helperPID: helperPID, helperReaped: reaped, forcedKill: forcedKill)
             )
         }
 
@@ -943,8 +956,8 @@ public enum ApplicationDriver {
         closePipes()
         return ActivationProcessOutput(
             terminationStatus: process.terminationStatus,
-            stdout: String(data: stdoutBuffer.snapshot(), encoding: .utf8) ?? "",
-            stderr: String(data: stderrBuffer.snapshot(), encoding: .utf8) ?? ""
+            stdout: String(decoding: stdoutBuffer.snapshot(), as: UTF8.self),
+            stderr: String(decoding: stderrBuffer.snapshot(), as: UTF8.self)
         )
     }
 
@@ -999,24 +1012,36 @@ public enum ApplicationDriver {
     }
 
     public static func openURL(_ value: String) throws {
+        try openURL(value, executableURL: URL(fileURLWithPath: "/usr/bin/open"), timeoutSeconds: 8)
+    }
+
+    static func openURL(_ value: String, executableURL: URL, timeoutSeconds: TimeInterval) throws {
         guard let url = URL(string: value), url.scheme != nil else {
             throw PluginError.invalidArguments("desktop_open_url requires an absolute URL with a scheme")
         }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        process.arguments = ["-g", url.absoluteString]
-        let errorPipe = Pipe()
-        process.standardError = errorPipe
+        let output: ActivationProcessOutput
         do {
-            try process.run()
-            process.waitUntilExit()
+            output = try runBoundedProcess(
+                executableURL: executableURL,
+                arguments: ["-g", url.absoluteString],
+                deadline: ActivationDeadline(timeoutSeconds: timeoutSeconds),
+                stage: "open_url"
+            )
+        } catch let error as PluginError {
+            throw PluginError(
+                code: "OPEN_URL_FAILED",
+                message: error.message,
+                retryable: error.retryable,
+                domain: "application",
+                details: error.details
+            )
         } catch {
             throw PluginError(code: "OPEN_URL_FAILED", message: error.localizedDescription, retryable: true, domain: "application")
         }
-        guard process.terminationStatus == 0 else {
-            let data = errorPipe.fileHandleForReading.readDataToEndOfFile()
-            let message = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw PluginError(code: "OPEN_URL_FAILED", message: message ?? "open exited with status \(process.terminationStatus)", retryable: true, domain: "application")
+        guard output.terminationStatus == 0 else {
+            let trimmed = output.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            let message = trimmed.isEmpty ? "open exited with status \(output.terminationStatus)" : trimmed
+            throw PluginError(code: "OPEN_URL_FAILED", message: message, retryable: true, domain: "application")
         }
     }
 
