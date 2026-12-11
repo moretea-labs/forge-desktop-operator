@@ -10,8 +10,8 @@ import Testing
         "enabled": .bool(true),
         "nested": .array([.null, .string("value")])
     ])
-    let data = try JSONEncoder.repoHarness.encode(value)
-    #expect(try JSONDecoder.repoHarness.decode(JSONValue.self, from: data) == value)
+    let data = try JSONEncoder.desktopOperator.encode(value)
+    #expect(try JSONDecoder.desktopOperator.decode(JSONValue.self, from: data) == value)
 }
 
 @Test func handshakeReturnsVersionedIdentity() throws {

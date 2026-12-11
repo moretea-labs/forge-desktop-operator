@@ -26,9 +26,6 @@ LOG_DIR="$APP_ROOT/logs"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 SOCKET="$RUN_DIR/desktop-operator.sock"
 
-LEGACY_LABEL="com.moretea.repo-harness.desktop-operator"
-LEGACY_PLIST="$HOME/Library/LaunchAgents/$LEGACY_LABEL.plist"
-LEGACY_SOCKET="$HOME/Library/Caches/repo-harness/desktop-operator.sock"
 
 if git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   [[ -z "$(git -C "$ROOT" status --porcelain)" ]] || { echo "Refusing uncommitted Desktop Operator source in production installer" >&2; exit 1; }
@@ -84,10 +81,6 @@ fi
 # fully built and signed in a private stage at this point.
 DOMAIN="gui/$(id -u)"
 TARGET="$DOMAIN/$LABEL"
-if launchctl print "$DOMAIN/$LEGACY_LABEL" >/dev/null 2>&1; then
-  echo "Legacy LaunchAgent remains registered; reconcile its owner first" >&2
-  exit 1
-fi
 if [[ -d "$APP_BUNDLE" ]]; then
   /usr/bin/codesign --verify --deep --strict "$APP_BUNDLE"
   [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_BUNDLE/Contents/Info.plist")" == "$BUNDLE_ID" ]] || { echo "Installed app identity mismatch" >&2; exit 1; }

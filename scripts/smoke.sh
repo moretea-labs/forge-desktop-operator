@@ -3,7 +3,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TEMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/desktop-operator-smoke.XXXXXX")"
 SOCKET="$TEMP_ROOT/operator.sock"
-export REPO_HARNESS_DESKTOP_OPERATOR_HOME="$TEMP_ROOT/home"
+export FORGE_DESKTOP_OPERATOR_HOME="$TEMP_ROOT/home"
 cleanup() {
   if [[ -n "${PID:-}" ]]; then kill "$PID" 2>/dev/null || true; fi
   rm -rf "$TEMP_ROOT"

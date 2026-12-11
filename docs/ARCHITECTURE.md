@@ -82,7 +82,7 @@ TCC-sensitive actions execute from `Forge Desktop Operator.app`. Accessibility a
 
 There is intentionally no durable Desktop Computer session database. Registration, release binaries, artifacts, and logs are provider lifecycle assets; they are not Computer target/session authority. The short-lived socket and lock remain under `~/Library/Caches/Forge` to keep the Unix socket path bounded.
 
-The LaunchAgent starts through `/usr/bin/env -i` with a minimal `HOME`, `PATH`, `LANG`, and `TMPDIR` allowlist. Controller credentials and unrelated user-session environment variables are not inherited. Legacy Repo Harness environment/path names remain read-compatible only where migration requires them.
+The LaunchAgent starts through `/usr/bin/env -i` with a minimal `HOME`, `PATH`, `LANG`, and `TMPDIR` allowlist. Controller credentials and unrelated user-session environment variables are not inherited.
 
 ## Integration boundary
 

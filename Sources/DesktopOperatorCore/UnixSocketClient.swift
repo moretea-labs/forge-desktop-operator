@@ -39,7 +39,7 @@ public enum UnixSocketClient {
         }
         guard result == 0 else { throw socketError("connect") }
 
-        var payload = try JSONEncoder.repoHarness.encode(request)
+        var payload = try JSONEncoder.desktopOperator.encode(request)
         payload.append(0x0A)
         try writeAll(payload, to: descriptor)
 
@@ -86,7 +86,7 @@ public enum UnixSocketClient {
                 if response.count > maxResponseBytes {
                     throw PluginError(code: "SOCKET_RESPONSE_TOO_LARGE", message: "Plugin response exceeded 16 MiB", domain: "transport")
                 }
-                return try JSONDecoder.repoHarness.decode(RPCResponse.self, from: response)
+                return try JSONDecoder.desktopOperator.decode(RPCResponse.self, from: response)
             }
             response.append(contentsOf: slice)
             if response.count > maxResponseBytes {

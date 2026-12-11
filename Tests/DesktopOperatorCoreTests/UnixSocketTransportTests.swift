@@ -125,7 +125,7 @@ private final class LockedBox<T>: @unchecked Sendable {
         _ = Darwin.read(clientFD, &reqBuf, reqBuf.count)
 
         let response = RPCResponse(id: "big-1", result: .object(["payload": .string(largeText)]))
-        guard var encoded = try? JSONEncoder.repoHarness.encode(response) else { return }
+        guard var encoded = try? JSONEncoder.desktopOperator.encode(response) else { return }
         encoded.append(0x0A)
         var offset = 0
         while offset < encoded.count {

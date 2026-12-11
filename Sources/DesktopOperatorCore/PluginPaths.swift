@@ -3,7 +3,7 @@ import Foundation
 public enum PluginPaths {
     private static var configuredHome: String? {
         let environment = ProcessInfo.processInfo.environment
-        let value = environment["FORGE_DESKTOP_OPERATOR_HOME"] ?? environment["REPO_HARNESS_DESKTOP_OPERATOR_HOME"]
+        let value = environment["FORGE_DESKTOP_OPERATOR_HOME"]
         guard let value, !value.isEmpty else { return nil }
         return NSString(string: value).expandingTildeInPath
     }

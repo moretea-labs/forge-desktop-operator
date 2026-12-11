@@ -715,7 +715,7 @@ public final class PluginRuntime {
     }
 
     private func decode<T: Decodable>(_ type: T.Type, from value: JSONValue) throws -> T {
-        let data = try JSONEncoder.repoHarness.encode(value)
-        return try JSONDecoder.repoHarness.decode(type, from: data)
+        let data = try JSONEncoder.desktopOperator.encode(value)
+        return try JSONDecoder.desktopOperator.decode(type, from: data)
     }
 }

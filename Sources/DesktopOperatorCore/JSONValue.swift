@@ -69,13 +69,13 @@ public enum JSONValue: Codable, Equatable, Sendable {
     }
 
     public static func encode<T: Encodable>(_ value: T) throws -> JSONValue {
-        let data = try JSONEncoder.repoHarness.encode(value)
+        let data = try JSONEncoder.desktopOperator.encode(value)
         return try JSONDecoder().decode(JSONValue.self, from: data)
     }
 }
 
 extension JSONEncoder {
-    public static var repoHarness: JSONEncoder {
+    public static var desktopOperator: JSONEncoder {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .iso8601
@@ -84,7 +84,7 @@ extension JSONEncoder {
 }
 
 extension JSONDecoder {
-    public static var repoHarness: JSONDecoder {
+    public static var desktopOperator: JSONDecoder {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return decoder

@@ -8,7 +8,7 @@ func option(_ name: String, in arguments: [String]) -> String? {
 }
 
 func printEncoded<T: Encodable>(_ value: T) throws {
-    let data = try JSONEncoder.repoHarness.encode(value)
+    let data = try JSONEncoder.desktopOperator.encode(value)
     FileHandle.standardOutput.write(data)
     FileHandle.standardOutput.write(Data([0x0A]))
 }
@@ -16,7 +16,7 @@ func printEncoded<T: Encodable>(_ value: T) throws {
 func parseJSON(_ raw: String?) throws -> JSONValue {
     guard let raw else { return .object([:]) }
     guard let data = raw.data(using: .utf8) else { throw PluginError.invalidArguments("Invalid UTF-8 JSON") }
-    return try JSONDecoder.repoHarness.decode(JSONValue.self, from: data)
+    return try JSONDecoder.desktopOperator.decode(JSONValue.self, from: data)
 }
 
 let arguments = Array(CommandLine.arguments.dropFirst())
@@ -41,7 +41,22 @@ let command = arguments.first ?? "help"
         fputs("desktop-operator listening at \(path)\n", stderr)
         DispatchQueue.global(qos: .userInitiated).async {
             do { try server.run() } catch { state.set(error) }
-            DispatchQueue.main.async { application.stop(nil) }
+            DispatchQueue.main.async {
+                application.stop(nil)
+                if let wakeup = NSEvent.otherEvent(
+                    with: .applicationDefined,
+                    location: .zero,
+                    modifierFlags: [],
+                    timestamp: 0,
+                    windowNumber: 0,
+                    context: nil,
+                    subtype: 0,
+                    data1: 0,
+                    data2: 0
+                ) {
+                    application.postEvent(wakeup, atStart: true)
+                }
+            }
         }
         application.run()
         if let error = state.get() { throw error }

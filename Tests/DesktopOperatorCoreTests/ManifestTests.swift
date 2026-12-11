@@ -6,7 +6,7 @@ import Testing
     let testFile = URL(fileURLWithPath: #filePath)
     let root = testFile.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     let data = try Data(contentsOf: root.appendingPathComponent("forge-plugin.json"))
-    let json = try JSONDecoder.repoHarness.decode(JSONValue.self, from: data)
+    let json = try JSONDecoder.desktopOperator.decode(JSONValue.self, from: data)
     #expect(json["id"]?.stringValue == PluginManifest.current.id)
     #expect(json["version"]?.stringValue == PluginManifest.current.version)
     #expect(json["protocolVersion"]?.stringValue == PluginManifest.current.protocolVersion)

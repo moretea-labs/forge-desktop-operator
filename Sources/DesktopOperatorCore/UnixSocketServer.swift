@@ -144,7 +144,7 @@ public final class UnixSocketServer: @unchecked Sendable {
                         domain: "transport"
                     )
                 )
-                if var encoded = try? JSONEncoder.repoHarness.encode(overflowResponse) {
+                if var encoded = try? JSONEncoder.desktopOperator.encode(overflowResponse) {
                     encoded.append(0x0A)
                     try? writeAll(encoded, to: descriptor)
                 }
@@ -158,14 +158,14 @@ public final class UnixSocketServer: @unchecked Sendable {
 
                 let response: RPCResponse
                 do {
-                    let request = try JSONDecoder.repoHarness.decode(RPCRequest.self, from: line)
+                    let request = try JSONDecoder.desktopOperator.decode(RPCRequest.self, from: line)
                     response = runtime.handle(request)
                 } catch {
                     response = RPCResponse(id: "unknown", error: PluginError(code: "INVALID_REQUEST", message: error.localizedDescription, domain: "protocol"))
                 }
 
                 do {
-                    var encoded = try JSONEncoder.repoHarness.encode(response)
+                    var encoded = try JSONEncoder.desktopOperator.encode(response)
                     encoded.append(0x0A)
                     try writeAll(encoded, to: descriptor)
                 } catch {
