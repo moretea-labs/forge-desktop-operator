@@ -10,10 +10,19 @@ public final class UnixSocketServer: @unchecked Sendable {
     private var ownsSocketPath = false
     private var stopped = false
     private let clientQueue = DispatchQueue(label: "com.moretea.forge.desktop-operator.clients", attributes: .concurrent)
+    static let defaultMaxRequestBytes = 16 * 1_024 * 1_024
+    private let maxRequestBytes: Int
 
     public init(path: String, runtime: PluginRuntime) {
         self.path = path
         self.runtime = runtime
+        self.maxRequestBytes = Self.defaultMaxRequestBytes
+    }
+
+    init(path: String, runtime: PluginRuntime, maxRequestBytes: Int) {
+        self.path = path
+        self.runtime = runtime
+        self.maxRequestBytes = max(1, maxRequestBytes)
     }
 
     deinit { stop() }
@@ -125,7 +134,22 @@ public final class UnixSocketServer: @unchecked Sendable {
                 return
             }
             pending.append(contentsOf: chunk.prefix(count))
-            if pending.count > 16 * 1_024 * 1_024 { return }
+            if pending.count > maxRequestBytes {
+                let overflowResponse = RPCResponse(
+                    id: "unknown",
+                    error: PluginError(
+                        code: "REQUEST_TOO_LARGE",
+                        message: "Request exceeded maximum frame size of \(maxRequestBytes) bytes",
+                        retryable: false,
+                        domain: "transport"
+                    )
+                )
+                if var encoded = try? JSONEncoder.repoHarness.encode(overflowResponse) {
+                    encoded.append(0x0A)
+                    try? writeAll(encoded, to: descriptor)
+                }
+                return
+            }
 
             while let newline = pending.firstIndex(of: 0x0A) {
                 let line = Data(pending[..<newline])

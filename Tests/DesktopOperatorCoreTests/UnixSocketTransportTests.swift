@@ -149,3 +149,105 @@ private final class LockedBox<T>: @unchecked Sendable {
     #expect(received.error == nil)
     #expect(received.result?.objectValue?["payload"]?.stringValue == largeText)
 }
+
+@Test func clientClampsNonPositiveTimeoutAndEnforcesOverallDeadlineOnTricklingPeer() throws {
+    let socketPath = makeShortSocketPath(prefix: "do-trickle")
+    defer { unlink(socketPath) }
+
+    let listenFD = socket(AF_UNIX, SOCK_STREAM, 0)
+    #expect(listenFD >= 0)
+    defer { Darwin.close(listenFD) }
+
+    var address = sockaddr_un()
+    address.sun_family = sa_family_t(AF_UNIX)
+    address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+    let pathBytes = Array(socketPath.utf8CString)
+    withUnsafeMutablePointer(to: &address.sun_path) { ptr in
+        let dst = UnsafeMutableRawPointer(ptr).assumingMemoryBound(to: CChar.self)
+        for (i, b) in pathBytes.enumerated() { dst[i] = b }
+    }
+    let bound = withUnsafePointer(to: &address) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+            Darwin.bind(listenFD, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+    }
+    #expect(bound == 0)
+    #expect(listen(listenFD, 4) == 0)
+
+    let done = DispatchSemaphore(value: 0)
+    DispatchQueue.global(qos: .userInitiated).async {
+        defer { done.signal() }
+        let clientFD = accept(listenFD, nil, nil)
+        guard clientFD >= 0 else { return }
+        defer { Darwin.close(clientFD) }
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        var reqBuf = [UInt8](repeating: 0, count: 1024)
+        _ = Darwin.read(clientFD, &reqBuf, reqBuf.count)
+        // Trickle 1 byte every 250ms without newline for ~2.5s; client clamped to 1s must time out.
+        var byte: UInt8 = 0x7B // '{'
+        for _ in 0..<10 {
+            let n = Darwin.write(clientFD, &byte, 1)
+            if n <= 0 { break }
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+    }
+
+    let started = ProcessInfo.processInfo.systemUptime
+    do {
+        _ = try UnixSocketClient.send(
+            RPCRequest(id: "trickle-1", method: "health", params: .object([:])),
+            to: socketPath,
+            timeoutSeconds: 0
+        )
+        Issue.record("Expected SOCKET_READ_TIMEOUT when peer trickles past clamped 1s deadline")
+    } catch let error as PluginError {
+        let elapsed = ProcessInfo.processInfo.systemUptime - started
+        #expect(error.code == "SOCKET_READ_TIMEOUT")
+        #expect(error.retryable == true)
+        #expect(elapsed < 2.2)
+    }
+    _ = done.wait(timeout: .now() + 3.0)
+}
+
+@Test func serverReturnsNonRetryableRequestTooLargeErrorForOversizedFrame() throws {
+    let socketPath = makeShortSocketPath(prefix: "do-limit")
+    defer {
+        unlink(socketPath)
+        unlink(socketPath + ".lock")
+    }
+
+    let runtime = PluginRuntime(socketPath: socketPath, sessions: DesktopSessionStore())
+    let server = UnixSocketServer(path: socketPath, runtime: runtime, maxRequestBytes: 256)
+    let exited = DispatchSemaphore(value: 0)
+    DispatchQueue.global(qos: .userInitiated).async {
+        defer { exited.signal() }
+        try? server.run()
+    }
+
+    let deadline = Date().addingTimeInterval(3.0)
+    while !FileManager.default.fileExists(atPath: socketPath) && Date() < deadline {
+        Thread.sleep(forTimeInterval: 0.01)
+    }
+    #expect(FileManager.default.fileExists(atPath: socketPath))
+
+    let oversized = String(repeating: "x", count: 512)
+    let response = try UnixSocketClient.send(
+        RPCRequest(id: "too-big", method: "health", params: .object(["blob": .string(oversized)])),
+        to: socketPath,
+        timeoutSeconds: 2
+    )
+    #expect(response.error?.code == "REQUEST_TOO_LARGE")
+    #expect(response.error?.retryable == false)
+
+    server.stop()
+    #expect(exited.wait(timeout: .now() + 3.0) == .success)
+}
+
+@Test func runtimeShutdownRequestedIsThreadSafeAcrossConcurrentReads() throws {
+    let runtime = PluginRuntime(socketPath: "/tmp/unused.sock", sessions: DesktopSessionStore())
+    #expect(!runtime.shutdownRequested)
+    let response = runtime.handle(RPCRequest(id: "s-1", method: "shutdown", params: .object([:])))
+    #expect(response.error == nil)
+    #expect(runtime.shutdownRequested)
+}

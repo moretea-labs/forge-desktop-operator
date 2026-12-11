@@ -9,7 +9,11 @@ public final class PluginRuntime {
     public let accessibility = AccessibilityDriver()
     private let computerProvider: ComputerProviderRuntime
     private let consoleUnlock = ConsoleUnlockCoordinator()
-    public private(set) var shutdownRequested = false
+    private let shutdownLock = NSLock()
+    private var _shutdownRequested = false
+    public var shutdownRequested: Bool {
+        shutdownLock.withLock { _shutdownRequested }
+    }
     public let socketPath: String
     private let physicalInputLock = NSRecursiveLock()
 
@@ -504,7 +508,7 @@ public final class PluginRuntime {
             guard let paramsValue = request.params else { throw PluginError.invalidArguments("macos_browser_automation requires params") }
             return try computerProvider.executeLegacyBrowserAutomation(paramsValue)
         case "shutdown":
-            shutdownRequested = true
+            shutdownLock.withLock { _shutdownRequested = true }
             return .object(["shutting_down": .bool(true)])
         default:
             throw PluginError.unsupported("Unknown RPC method \(request.method)")
@@ -534,6 +538,10 @@ public final class PluginRuntime {
                 results.append(.object(["index": .number(Double(index)), "action": .string(action), "ok": .bool(true), "result": result]))
             } catch let error as PluginError {
                 results.append(.object(["index": .number(Double(index)), "ok": .bool(false), "error": (try? JSONValue.encode(error.payload)) ?? .string(error.description)]))
+                if onError == "stop" { stoppedAt = index; break }
+            } catch {
+                let wrapped = PluginError(code: "INTERNAL_ERROR", message: error.localizedDescription, retryable: false, domain: "runtime")
+                results.append(.object(["index": .number(Double(index)), "ok": .bool(false), "error": (try? JSONValue.encode(wrapped.payload)) ?? .string(wrapped.description)]))
                 if onError == "stop" { stoppedAt = index; break }
             }
         }

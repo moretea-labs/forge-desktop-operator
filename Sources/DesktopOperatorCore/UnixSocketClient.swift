@@ -12,9 +12,14 @@ public enum UnixSocketClient {
             throw socketError("setsockopt_nosigpipe")
         }
 
-        var timeout = timeval(tv_sec: timeoutSeconds, tv_usec: 0)
-        setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-        setsockopt(descriptor, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        let effectiveTimeoutSeconds = max(1, timeoutSeconds)
+        var timeout = timeval(tv_sec: effectiveTimeoutSeconds, tv_usec: 0)
+        guard setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0 else {
+            throw socketError("setsockopt_rcvtimeo")
+        }
+        guard setsockopt(descriptor, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0 else {
+            throw socketError("setsockopt_sndtimeo")
+        }
 
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)
@@ -39,15 +44,40 @@ public enum UnixSocketClient {
         try writeAll(payload, to: descriptor)
 
         let maxResponseBytes = 16 * 1_024 * 1_024
+        let readDeadlineUptime = ProcessInfo.processInfo.systemUptime + Double(effectiveTimeoutSeconds)
         var response = Data()
         var chunk = [UInt8](repeating: 0, count: 8_192)
         while true {
+            let remaining = readDeadlineUptime - ProcessInfo.processInfo.systemUptime
+            if remaining <= 0 {
+                throw PluginError(
+                    code: "SOCKET_READ_TIMEOUT",
+                    message: "Timed out waiting for plugin response after \(effectiveTimeoutSeconds)s",
+                    retryable: true,
+                    domain: "transport"
+                )
+            }
+            let clampedMicros = max(1_000, Int(remaining * 1_000_000))
+            var readTimeout = timeval(
+                tv_sec: clampedMicros / 1_000_000,
+                tv_usec: __darwin_suseconds_t(clampedMicros % 1_000_000)
+            )
+            _ = setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &readTimeout, socklen_t(MemoryLayout<timeval>.size))
+
             let count = Darwin.read(descriptor, &chunk, chunk.count)
             if count == 0 {
                 throw PluginError(code: "SOCKET_RESPONSE_MISSING", message: "Plugin closed the connection without a response", retryable: true, domain: "transport")
             }
             if count < 0 {
                 if errno == EINTR { continue }
+                if errno == EAGAIN || errno == EWOULDBLOCK {
+                    throw PluginError(
+                        code: "SOCKET_READ_TIMEOUT",
+                        message: "Timed out waiting for plugin response after \(effectiveTimeoutSeconds)s",
+                        retryable: true,
+                        domain: "transport"
+                    )
+                }
                 throw socketError("read")
             }
             let slice = chunk[..<count]
